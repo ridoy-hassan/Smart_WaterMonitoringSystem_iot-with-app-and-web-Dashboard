@@ -1,0 +1,333 @@
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ------------------- USER SETTINGS -------------------
+#define WIFI_SSID      "Ridoy_Hassan"
+#define WIFI_PASS      "123456778"
+
+#define API_KEY        "AIzaSyAGnxvOhnPfdw4Jaf0H6dBfac7aJ1HffFI"
+#define DATABASE_URL   "https://watertempok-default-rtdb.asia-southeast1.firebasedatabase.app/"
+
+#define DEVICE_ID      "hridoy_esp32"  // Choose your unique device ID
+
+// ------------------- PIN CONFIG ----------------------
+const int PIN_TRIG       = 5;
+const int PIN_ECHO       = 18;
+const int PIN_TURBIDITY  = 34;
+const int PIN_DS18B20    = 4;
+const int PIN_FLOW1      = 27;
+const int PIN_FLOW2      = 25;
+const int PIN_RELAY      = 26;
+
+// Sensor calibration
+const int TURBIDITY_ADC_CLEAR  = 100;
+const int TURBIDITY_ADC_TURBID = 800;
+const int EMPTY_TANK_DISTANCE_CM = 20;  // Distance when tank is empty
+const int FULL_TANK_DISTANCE_CM  = 2;  // Distance when tank is full
+
+// ------------------- VARIABLES -----------------------
+volatile unsigned long flowPulses1 = 0;
+volatile unsigned long flowPulses2 = 0;
+float pulsesPerLiter1 = 450.0f;
+float pulsesPerLiter2 = 460.0f;
+float totalLiters1 = 0.0f;
+float totalLiters2 = 0.0f;
+float lastLpm1 = 0.0f;
+float lastLpm2 = 0.0f;
+float pricePerLiter1 = 1.5f;
+float pricePerLiter2 = 1.5f;
+float totalBill1 = 0.0f;
+float totalBill2 = 0.0f;
+
+unsigned long lastFlowCalcMs = 0;
+
+float tankHeightCm   = 120.0f;
+int   lowLevelPct    = 15;
+int   highLevelPct   = 85;
+bool  pumpState      = false;
+
+// Sensor values
+float turbidityNTU = 0.0f;
+String turbidityStatus = "UNKNOWN";
+float distanceCM = 0.0f;
+int waterLevelPercent = 0;
+
+// Firebase
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// DS18B20
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature sensors(&oneWire);
+
+
+void IRAM_ATTR onFlowPulse1() { flowPulses1++; }
+void IRAM_ATTR onFlowPulse2() { flowPulses2++; }
+
+float readUltrasonicCM() {
+  // Trigger 20us pulse
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(20);
+  digitalWrite(PIN_TRIG, LOW);
+
+  unsigned long duration = pulseIn(PIN_ECHO, HIGH);
+  if (duration == 0) return NAN; // Timeout
+  return (duration * 0.0343f) / 2.0f; // Convert to cm
+}
+
+void updateDistance() {
+  distanceCM = readUltrasonicCM();
+  if (!isnan(distanceCM)) {
+    // Calculate water level percentage
+    waterLevelPercent = (int)roundf(
+      ((float)EMPTY_TANK_DISTANCE_CM - distanceCM) / 
+      ((float)EMPTY_TANK_DISTANCE_CM - (float)FULL_TANK_DISTANCE_CM) * 100.0f
+    );
+    waterLevelPercent = constrain(waterLevelPercent, 0, 100);
+  } else {
+    waterLevelPercent = -1; // Error state
+  }
+}
+
+void updateTurbidity() {
+  int raw = analogRead(PIN_TURBIDITY);
+  turbidityNTU = map(raw, TURBIDITY_ADC_CLEAR, TURBIDITY_ADC_TURBID, 100, 0);
+  turbidityNTU = constrain(turbidityNTU, 0, 100);
+
+  if (turbidityNTU < 20)       turbidityStatus = "CLEAR";
+  else if (turbidityNTU < 50)  turbidityStatus = "CLOUDY";
+  else                         turbidityStatus = "DIRTY";
+}
+
+float readTemperatureC() {
+  sensors.requestTemperatures();
+  float temp = sensors.getTempCByIndex(0);
+  if (temp == DEVICE_DISCONNECTED_C) return NAN;
+  return temp;
+}
+
+void updateFlow() {
+  unsigned long now = millis();
+  unsigned long dt = now - lastFlowCalcMs;
+  if (dt < 1000) return;
+
+  float pulses1 = (float)flowPulses1;
+  flowPulses1 = 0;
+  lastLpm1 = (pulses1 / pulsesPerLiter1) * 60.0f * (1000.0f / dt);
+  float liters1 = (pulses1 / pulsesPerLiter1);
+  totalLiters1 += liters1;
+  totalBill1 += liters1 * pricePerLiter1;
+
+  float pulses2 = (float)flowPulses2;
+  flowPulses2 = 0;
+  lastLpm2 = (pulses2 / pulsesPerLiter2) * 60.0f * (1000.0f / dt);
+  float liters2 = (pulses2 / pulsesPerLiter2);
+  totalLiters2 += liters2;
+  totalBill2 += liters2 * pricePerLiter2;
+
+  lastFlowCalcMs = now;
+}
+
+void setPump(bool on) {
+  pumpState = on;
+  digitalWrite(PIN_RELAY, on ? LOW : HIGH);
+}
+
+String basePath() { return String("/devices/") + DEVICE_ID; }
+
+
+
+
+// ------------------- FIREBASE Backend------------------------
+
+
+
+
+void pushTelemetry(float tempC) {
+  String path = basePath() + "/View";
+  
+  // Time and system info
+  Firebase.RTDB.setInt(&fbdo, path + "/timestamp", millis()/1000);
+  
+  // Distance and level data
+  Firebase.RTDB.setFloat(&fbdo, path + "/distance/cm", distanceCM);
+  Firebase.RTDB.setInt(&fbdo, path + "/level/percent", waterLevelPercent);
+  Firebase.RTDB.setFloat(&fbdo, path + "/level/cm", tankHeightCm - distanceCM);
+  
+  // Turbidity data
+  Firebase.RTDB.setFloat(&fbdo, path + "/turbidity/ntu", turbidityNTU);
+  Firebase.RTDB.setString(&fbdo, path + "/turbidity/status", turbidityStatus);
+  
+  // Temperature data
+  Firebase.RTDB.setFloat(&fbdo, path + "/temperature/c", tempC);
+  Firebase.RTDB.setFloat(&fbdo, path + "/temperature/f", (tempC * 9.0/5.0) + 32.0);
+  
+  // Flow sensor 1 data
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow1/lpm", lastLpm1);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow1/total_liters", totalLiters1);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow1/price_per_liter", pricePerLiter1);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow1/total_bill", totalBill1);
+  
+  // Flow sensor 2 data
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow2/lpm", lastLpm2);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow2/total_liters", totalLiters2);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow2/price_per_liter", pricePerLiter2);
+  Firebase.RTDB.setFloat(&fbdo, path + "/flow2/total_bill", totalBill2);
+  
+  // Pump state
+  Firebase.RTDB.setBool(&fbdo, path + "/pump", pumpState);
+}
+
+void pullConfigAndControl() {
+  String cfg = basePath() + "/config";
+  String ctl = basePath() + "/control";
+
+  // Read configuration
+  if (Firebase.RTDB.getFloat(&fbdo, (cfg + "/tank_height_cm").c_str()))
+    tankHeightCm = fbdo.floatData();
+  if (Firebase.RTDB.getFloat(&fbdo, (cfg + "/pulses_per_liter1").c_str()))
+    pulsesPerLiter1 = fbdo.floatData();
+  if (Firebase.RTDB.getFloat(&fbdo, (cfg + "/pulses_per_liter2").c_str()))
+    pulsesPerLiter2 = fbdo.floatData();
+  if (Firebase.RTDB.getFloat(&fbdo, (cfg + "/price_per_liter1").c_str()))
+    pricePerLiter1 = fbdo.floatData();
+  if (Firebase.RTDB.getFloat(&fbdo, (cfg + "/price_per_liter2").c_str()))
+    pricePerLiter2 = fbdo.floatData();
+  if (Firebase.RTDB.getInt(&fbdo, (cfg + "/low_level_percent").c_str()))
+    lowLevelPct = fbdo.intData();
+  if (Firebase.RTDB.getInt(&fbdo, (cfg + "/high_level_percent").c_str()))
+    highLevelPct = fbdo.intData();
+
+  // Read control commands
+  bool forceOn=false, forceOff=false;
+  if (Firebase.RTDB.getBool(&fbdo, (ctl + "/force_on").c_str()))
+    forceOn  = fbdo.boolData();
+  if (Firebase.RTDB.getBool(&fbdo, (ctl + "/force_off").c_str()))
+    forceOff = fbdo.boolData();
+
+  // Individual reset commands
+  bool resetUsage1 = false;
+  bool resetUsage2 = false;
+  if (Firebase.RTDB.getBool(&fbdo, (ctl + "/reset_usage1").c_str()))
+    resetUsage1 = fbdo.boolData();
+  if (Firebase.RTDB.getBool(&fbdo, (ctl + "/reset_usage2").c_str()))
+    resetUsage2 = fbdo.boolData();
+
+  if (resetUsage1) {
+    totalLiters1 = 0;
+    totalBill1 = 0;
+    Firebase.RTDB.setBool(&fbdo, (ctl + "/reset_usage1").c_str(), false);
+  }
+  if (resetUsage2) {
+    totalLiters2 = 0;
+    totalBill2 = 0;
+    Firebase.RTDB.setBool(&fbdo, (ctl + "/reset_usage2").c_str(), false);
+  }
+
+  // Pump control
+  if (forceOn && !forceOff) setPump(true);
+  else if (forceOff && !forceOn) setPump(false);
+  else {
+    if (!isnan(distanceCM)) {
+      if (waterLevelPercent <= lowLevelPct)  setPump(true);
+      if (waterLevelPercent >= highLevelPct) setPump(false);
+    }
+  }
+}
+
+// ------------------- SETUP ---------------------------
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize pins
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_TURBIDITY, INPUT);
+  pinMode(PIN_RELAY, OUTPUT);
+  digitalWrite(PIN_RELAY, HIGH);
+
+  pinMode(PIN_FLOW1, INPUT_PULLUP);
+  pinMode(PIN_FLOW2, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_FLOW1), onFlowPulse1, RISING);
+  attachInterrupt(digitalPinToInterrupt(PIN_FLOW2), onFlowPulse2, RISING);
+
+  sensors.begin();
+
+  // Connect to WiFi
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300); Serial.print(".");
+  }
+  Serial.println("\nWiFi connected.");
+
+  // Initialize Firebase
+  config.api_key = API_KEY;
+  config.database_url = DATABASE_URL;
+  
+  if (Firebase.signUp(&config, &auth, "", "")) {
+    Serial.println("Firebase anonymous sign-in OK");
+  } else {
+    Serial.printf("Firebase sign-up error: %s\n", config.signer.signupError.message.c_str());
+  }
+  
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+
+  // Initialize database structure
+  String path = basePath();
+  Firebase.RTDB.setFloat(&fbdo, path + "/config/tank_height_cm", tankHeightCm);
+  Firebase.RTDB.setFloat(&fbdo, path + "/config/pulses_per_liter1", pulsesPerLiter1);
+  Firebase.RTDB.setFloat(&fbdo, path + "/config/pulses_per_liter2", pulsesPerLiter2);
+  Firebase.RTDB.setFloat(&fbdo, path + "/config/price_per_liter1", pricePerLiter1);
+  Firebase.RTDB.setFloat(&fbdo, path + "/config/price_per_liter2", pricePerLiter2);
+  Firebase.RTDB.setInt(&fbdo, path + "/config/low_level_percent", lowLevelPct);
+  Firebase.RTDB.setInt(&fbdo, path + "/config/high_level_percent", highLevelPct);
+  Firebase.RTDB.setBool(&fbdo, path + "/control/force_on", false);
+  Firebase.RTDB.setBool(&fbdo, path + "/control/force_off", false);
+  Firebase.RTDB.setBool(&fbdo, path + "/control/reset_usage1", false);
+  Firebase.RTDB.setBool(&fbdo, path + "/control/reset_usage2", false);
+
+  lastFlowCalcMs = millis();
+}
+
+// ------------------- LOOP ----------------------------
+void loop() {
+  if (!Firebase.ready()) {
+    Serial.println("Firebase not ready, reconnecting...");
+    delay(1000);
+    return;
+  }
+
+  // Update all sensor readings
+  updateDistance();
+  updateTurbidity();
+  float tempC = readTemperatureC();
+  updateFlow();
+  pullConfigAndControl();
+
+  // Push to Firebase every 2 milliseconds
+  static unsigned long lastPush = 0;
+  if (millis() - lastPush > 200) {
+    pushTelemetry(tempC);
+    lastPush = millis();
+    
+    // Debug output
+    Serial.println("\n----- SENSOR READINGS -----");
+    Serial.printf("Distance: %.1f cm | Level: %d%%\n", distanceCM, waterLevelPercent);
+    Serial.printf("Turbidity: %.1f NTU (%s)\n", turbidityNTU, turbidityStatus.c_str());
+    Serial.printf("Temperature: %.1f°C\n", tempC);
+    Serial.printf("Flow1: %.2f L/min | Total: %.2f L | Bill: $%.2f\n", 
+                 lastLpm1, totalLiters1, totalBill1);
+    Serial.printf("Flow2: %.2f L/min | Total: %.2f L | Bill: $%.2f\n", 
+                 lastLpm2, totalLiters2, totalBill2);
+    Serial.printf("Pump: %s\n", pumpState ? "ON" : "OFF");
+    Serial.println("--------------------------");
+  }
+
+  delay(200);
+}
